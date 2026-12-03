@@ -1,6 +1,8 @@
 gradio>=6.0.0
 pandas>=2.0.0
 numpy>=1.24.0
+requests>=2.31.0
+curl_cffi>=0.7.0
 tradingview_screener>=3.2.0
 openpyxl>=3.1.0
 pytz

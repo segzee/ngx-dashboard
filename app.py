@@ -25,6 +25,7 @@ import warnings
 import pytz
 import numpy as np
 import pandas as pd
+import requests
 import gradio as gr
 import plotly.graph_objects as go
 import plotly.express as px
@@ -34,6 +35,12 @@ from sklearn.preprocessing import StandardScaler, MinMaxScaler
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
 from tradingview_screener import Query
+
+try:
+    from curl_cffi import requests as cffi_requests
+    CURL_CFFI_AVAILABLE = True
+except ImportError:
+    CURL_CFFI_AVAILABLE = False
 
 # Monkeypatch scikit-learn compatibility for unpickling ColumnTransformer & SimpleImputer bundles
 import sklearn.compose._column_transformer as sct
@@ -129,16 +136,21 @@ ML_MODEL_DIR = os.path.join(
 )
 
 # Application In-Memory State
+SNAPSHOT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "ngx_snapshot.json")
 STATE = {
     "df":            None,
     "last_updated":  None,
     "gsheet_synced": None,
+    "is_live_tv":    False,
     "status":        "🟢 Platform ready. Click 'Refresh Market Data' to load live prices.",
     "export_path":   os.path.abspath("NGX_Stocks_Data.xlsx"),
     "manager_views": list(DEFAULT_NOTEBOOK_MANAGER_VIEWS),
-    "theme":         "Dark Obsidian",
+    "theme":         "🌙 Dark Obsidian",
     "ml_bundle":     None
 }
+
+def _is_dark_theme():
+    return "Dark" in str(STATE.get("theme", "Dark"))
 
 # ==============================================================================
 # 2. UTILITY & MATHEMATICAL FUNCTIONS (FROM NOTEBOOKS)
@@ -381,70 +393,259 @@ def push_to_gsheet(df, worksheet_idx=GSHEET_TAB_INDEX):
     except Exception as exc:
         return False, f"❌ Google Sheet update error: {exc}"
 
-def fetch_ngx_market():
-    """Fetch real-time NGX equities and technicals via TradingView Screener."""
+TV_SCAN_COLUMNS = [
+    "name", "close", "open", "high", "volume", "change",
+    "basic_eps_net_income", "ebitda_fy", "Perf.5Y", "Perf.Y",
+    "last_annual_revenue", "price_book_ratio", "price_earnings_ttm",
+    "enterprise_value_current", "market_cap_basic",
+    "average_volume_30d_calc", "enterprise_value_ebitda_ttm",
+    "dividends_yield_current", "EMA50", "VWAP", "RSI", "sector", "industry"
+]
+
+TV_CLEAN_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json",
+    "Content-Type": "application/json",
+    "Origin": "https://www.tradingview.com",
+    "Referer": "https://www.tradingview.com/",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+def _normalize_ngx_df(df):
+    """Standardize column types, derived EMA50 divergence, and sort order."""
+    if df is None or df.empty:
+        return pd.DataFrame()
+    df = df.copy()
+    if "ticker" in df.columns:
+        df["symbol"] = df["ticker"].astype(str).str.replace("NSENG:", "", regex=False)
+    elif "name" in df.columns:
+        df["symbol"] = df["name"].astype(str)
+
+    numeric_cols = [
+        "close", "open", "high", "volume", "change",
+        "basic_eps_net_income", "ebitda_fy", "Perf.5Y", "Perf.Y",
+        "last_annual_revenue", "price_book_ratio", "price_earnings_ttm",
+        "enterprise_value_current", "market_cap_basic",
+        "average_volume_30d_calc", "enterprise_value_ebitda_ttm",
+        "dividends_yield_current", "EMA50", "VWAP", "RSI"
+    ]
+    for col in numeric_cols:
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    if "market_cap_basic" not in df.columns and "enterprise_value_current" in df.columns:
+        df["market_cap_basic"] = df["enterprise_value_current"]
+    elif "market_cap_basic" in df.columns and "enterprise_value_current" in df.columns:
+        df["market_cap_basic"] = df["market_cap_basic"].fillna(df["enterprise_value_current"])
+
+    if "EMA50" in df.columns and "close" in df.columns:
+        df["EMA50_pct_diff"] = ((df["EMA50"] - df["close"]) / df["close"].replace(0, np.nan)) * 100
+    else:
+        df["EMA50_pct_diff"] = np.nan
+
+    if "market_cap_basic" in df.columns:
+        df = df.sort_values(by="market_cap_basic", ascending=False).reset_index(drop=True)
+    return df
+
+def _parse_tv_scan_json(payload_json):
+    rows = payload_json.get("data", []) if isinstance(payload_json, dict) else []
+    records = []
+    for item in rows:
+        rec = {"ticker": item.get("s", "")}
+        vals = item.get("d", [])
+        for k, v in zip(TV_SCAN_COLUMNS, vals):
+            rec[k] = v
+        records.append(rec)
+    return pd.DataFrame(records)
+
+def _query_tradingview_ngx():
+    """Try clean Chrome headers, curl_cffi TLS impersonation, and tradingview_screener."""
+    nigeria_payload = {
+        "columns": TV_SCAN_COLUMNS,
+        "range": [0, 200],
+        "markets": ["nigeria"],
+        "symbols": {"query": {"types": ["stock", "dr", "fund"]}}
+    }
+    global_payload = {
+        "columns": TV_SCAN_COLUMNS,
+        "range": [0, 200],
+        "markets": ["nigeria"],
+        "filter": [{"left": "exchange", "operation": "equal", "right": "NSENG"}],
+        "symbols": {"query": {"types": ["stock", "dr", "fund"]}}
+    }
+    errors = []
+
+    # 1. Chrome TLS fingerprint impersonation (best against CloudFront WAF)
+    if CURL_CFFI_AVAILABLE:
+        for url, body in [
+            ("https://scanner.tradingview.com/nigeria/scan", nigeria_payload),
+            ("https://scanner.tradingview.com/global/scan", global_payload),
+        ]:
+            try:
+                resp = cffi_requests.post(
+                    url, json=body, headers=TV_CLEAN_HEADERS,
+                    impersonate="chrome", timeout=20
+                )
+                if resp.status_code == 200:
+                    df = _parse_tv_scan_json(resp.json())
+                    if not df.empty:
+                        return df, None
+                errors.append(f"{url} -> HTTP {resp.status_code}")
+            except Exception as exc:
+                errors.append(f"{url} -> {exc}")
+
+    # 2. Clean standard JSON headers via requests (without tradingview_screener's stale HTTP/2 pseudo-headers)
+    for url, body in [
+        ("https://scanner.tradingview.com/nigeria/scan", nigeria_payload),
+        ("https://scanner.tradingview.com/global/scan", global_payload),
+    ]:
+        try:
+            resp = requests.post(url, json=body, headers=TV_CLEAN_HEADERS, timeout=20)
+            if resp.status_code == 200:
+                df = _parse_tv_scan_json(resp.json())
+                if not df.empty:
+                    return df, None
+            errors.append(f"{url} -> HTTP {resp.status_code}")
+        except Exception as exc:
+            errors.append(f"{url} -> {exc}")
+
+    # 3. Fallback to tradingview_screener Query with clean headers
     try:
         q = (
             Query()
-            .select(
-                "name", "close", "open", "high", "volume", "change",
-                "basic_eps_net_income", "ebitda_fy", "Perf.5Y", "Perf.Y",
-                "last_annual_revenue", "price_book_ratio", "price_earnings_ttm",
-                "enterprise_value_current", "market_cap_basic",
-                "average_volume_30d_calc", "enterprise_value_ebitda_ttm",
-                "dividends_yield_current", "EMA50", "VWAP", "RSI", "sector", "industry"
-            )
+            .select(*TV_SCAN_COLUMNS)
             .limit(200)
             .set_markets("nigeria")
             .set_property("symbols", {"query": {"types": ["stock", "dr", "fund"]}})
         )
-        data = q.get_scanner_data()
+        data = q.get_scanner_data(headers=TV_CLEAN_HEADERS)
         df = data[1] if isinstance(data, tuple) and len(data) == 2 else pd.DataFrame()
+        if not df.empty:
+            return df, None
+    except Exception as exc:
+        errors.append(f"Query fallback -> {exc}")
 
-        if df.empty:
-            return STATE["df"], "⚠️ TradingView query returned an empty dataset."
+    return pd.DataFrame(), " | ".join(errors[-2:]) if errors else "TradingView request failed"
 
-        if "ticker" in df.columns:
-            df["symbol"] = df["ticker"].astype(str).str.replace("NSENG:", "", regex=False)
-        else:
-            df["symbol"] = df["name"]
-
-        numeric_cols = [
-            "close", "open", "high", "volume", "change",
-            "basic_eps_net_income", "ebitda_fy", "Perf.5Y", "Perf.Y",
-            "last_annual_revenue", "price_book_ratio", "price_earnings_ttm",
-            "enterprise_value_current", "market_cap_basic",
-            "average_volume_30d_calc", "enterprise_value_ebitda_ttm",
-            "dividends_yield_current", "EMA50", "VWAP", "RSI"
-        ]
-        for col in numeric_cols:
-            if col in df.columns:
-                df[col] = pd.to_numeric(df[col], errors="coerce")
-
-        if "EMA50" in df.columns and "close" in df.columns:
-            df["EMA50_pct_diff"] = ((df["EMA50"] - df["close"]) / df["close"].replace(0, np.nan)) * 100
-        else:
-            df["EMA50_pct_diff"] = np.nan
-
-        if "market_cap_basic" in df.columns:
-            df = df.sort_values(by="market_cap_basic", ascending=False).reset_index(drop=True)
-
-        ts = now_wat_str()
-        STATE["df"] = df
-        STATE["last_updated"] = ts
-        STATE["status"] = f"🟢 Connected | Live NGX feed active • {ts} ({len(df)} tickers)"
-
+def _load_cloud_fallback_df():
+    """
+    When CloudFront blocks cloud server IPs (403), load the bundled NGX snapshot
+    and overlay the latest synced NGX Database rows from Google Sheets.
+    """
+    snap_df = pd.DataFrame()
+    snap_time = None
+    if os.path.exists(SNAPSHOT_PATH):
         try:
-            df.to_excel(STATE["export_path"], index=False)
+            with open(SNAPSHOT_PATH, "r", encoding="utf-8") as f:
+                snap = json.load(f)
+            snap_df = pd.DataFrame(snap.get("rows", []))
+            snap_time = snap.get("updated_at")
         except Exception:
-            pass
+            snap_df = pd.DataFrame()
 
-        return df, STATE["status"]
+    if snap_df.empty and os.path.exists(STATE["export_path"]):
+        try:
+            snap_df = pd.read_excel(STATE["export_path"])
+        except Exception:
+            snap_df = pd.DataFrame()
+
+    gs_df = pd.DataFrame()
+    gs_title = "NGX Database"
+    gc, _ = get_gsheet_client()
+    if gc is not None:
+        try:
+            sh = gc.open_by_url(GSHEET_URL)
+            wks = sh[GSHEET_TAB_INDEX]
+            gs_title = wks.title
+            gs_df = wks.get_as_df()
+            if not gs_df.empty and "name" in gs_df.columns:
+                gs_df = gs_df[gs_df["name"].astype(str).str.strip() != ""].copy()
+        except Exception:
+            gs_df = pd.DataFrame()
+
+    if not gs_df.empty and not snap_df.empty and "name" in snap_df.columns:
+        merged = pd.merge(
+            gs_df,
+            snap_df.drop(columns=[c for c in gs_df.columns if c != "name"], errors="ignore"),
+            on="name",
+            how="left"
+        )
+        return _normalize_ngx_df(merged), f"Google Sheet '{gs_title}' + NGX Snapshot ({snap_time or 'bundled'})"
+    if not gs_df.empty:
+        return _normalize_ngx_df(gs_df), f"Google Sheet '{gs_title}'"
+    if not snap_df.empty:
+        return _normalize_ngx_df(snap_df), f"Bundled NGX Snapshot ({snap_time or 'local'})"
+    return pd.DataFrame(), None
+
+def fetch_ngx_market():
+    """Fetch real-time NGX equities and technicals via TradingView Screener, with cloud fallback."""
+    try:
+        df, tv_err = _query_tradingview_ngx()
+
+        if df is not None and not df.empty:
+            df = _normalize_ngx_df(df)
+            ts = now_wat_str()
+            STATE["df"] = df
+            STATE["last_updated"] = ts
+            STATE["is_live_tv"] = True
+            STATE["status"] = f"🟢 Connected | Live NGX feed active • {ts} ({len(df)} tickers)"
+
+            try:
+                df.to_excel(STATE["export_path"], index=False)
+            except Exception:
+                pass
+            try:
+                os.makedirs(os.path.dirname(SNAPSHOT_PATH), exist_ok=True)
+                snap_cols = [c for c in ["ticker"] + TV_SCAN_COLUMNS if c in df.columns]
+                with open(SNAPSHOT_PATH, "w", encoding="utf-8") as f:
+                    json.dump(
+                        {
+                            "updated_at": ts,
+                            "rows": df[snap_cols].where(pd.notna(df[snap_cols]), None).to_dict(orient="records"),
+                        },
+                        f,
+                    )
+            except Exception:
+                pass
+
+            return df, STATE["status"]
+
+        # CloudFront 403 / network fallback: use cached session or Google Sheet + Snapshot
+        if STATE["df"] is not None and not STATE["df"].empty:
+            STATE["is_live_tv"] = False
+            STATE["status"] = (
+                f"🟡 TradingView temporarily blocked ({tv_err}) • "
+                f"Serving cached data from {STATE['last_updated']} ({len(STATE['df'])} tickers)"
+            )
+            return STATE["df"], STATE["status"]
+
+        fb_df, fb_source = _load_cloud_fallback_df()
+        if not fb_df.empty:
+            ts = now_wat_str()
+            STATE["df"] = fb_df
+            STATE["last_updated"] = ts
+            STATE["is_live_tv"] = False
+            STATE["status"] = (
+                f"🟡 Live TradingView blocked on cloud IP (403) • "
+                f"Loaded {fb_source} ({len(fb_df)} tickers)"
+            )
+            return fb_df, STATE["status"]
+
+        return pd.DataFrame(), f"⚠️ Network/API Notice: {tv_err}"
 
     except Exception as exc:
         err = f"⚠️ Network/API Notice: {exc}"
         if STATE["df"] is not None:
+            STATE["is_live_tv"] = False
             return STATE["df"], f"{err} (Serving cached data from {STATE['last_updated']})"
+        fb_df, fb_source = _load_cloud_fallback_df()
+        if not fb_df.empty:
+            STATE["df"] = fb_df
+            STATE["is_live_tv"] = False
+            return fb_df, f"🟡 Loaded {fb_source} ({len(fb_df)} tickers) after API notice: {exc}"
         return pd.DataFrame(), err
 
 # ==============================================================================
@@ -568,7 +769,7 @@ def run_ml_ensemble_predictions(decision_threshold=0.50, top_n=15):
         marker=dict(size=9, symbol="star")
     ))
 
-    is_dark = STATE.get("theme", "Dark Obsidian") == "Dark Obsidian"
+    is_dark = _is_dark_theme()
     fig.update_layout(
         title=f"🤖 Ensemble 5-Day Breakout Conviction (Top {top_n} Equities)",
         xaxis_tickangle=-45, yaxis_title="Breakout Probability (%)",
@@ -750,7 +951,7 @@ def build_market_charts(df):
     if df is None or df.empty:
         return go.Figure(), go.Figure(), go.Figure()
 
-    is_dark = STATE.get("theme", "Dark Obsidian") == "Dark Obsidian"
+    is_dark = _is_dark_theme()
     font_col = "#cbd5e1" if is_dark else "#1e293b"
 
     # Top 5Y Performers
@@ -939,7 +1140,7 @@ def run_full_black_litterman(
         "Risk Contribution (%)": (rc * 100).round(2)
     }).sort_values(by="BL Optimal Weight (%)", ascending=False).reset_index(drop=True)
 
-    is_dark = STATE.get("theme", "Dark Obsidian") == "Dark Obsidian"
+    is_dark = _is_dark_theme()
     font_col = "#cbd5e1" if is_dark else "#1e293b"
 
     fig_donut = go.Figure(go.Pie(
@@ -1033,7 +1234,7 @@ def compute_correlation_matrix(selected_tickers):
     ret_df = pd.DataFrame(series_dict)
     corr_matrix = ret_df.corr().round(2)
 
-    is_dark = STATE.get("theme", "Dark Obsidian") == "Dark Obsidian"
+    is_dark = _is_dark_theme()
     fig_corr = go.Figure(go.Heatmap(
         z=corr_matrix.values,
         x=corr_matrix.columns,
@@ -1091,7 +1292,7 @@ def forecast_stock_price(ticker_name, horizon_days=30):
     upper_band = forecast_central * np.exp(1.645 * uncertainty)
     lower_band = forecast_central * np.exp(-1.645 * uncertainty)
 
-    is_dark = STATE.get("theme", "Dark Obsidian") == "Dark Obsidian"
+    is_dark = _is_dark_theme()
     fig = go.Figure()
     fig.add_trace(go.Scatter(
         x=hist_dates, y=hist_prices,
@@ -1199,7 +1400,7 @@ def run_ml_clustering(n_clusters=4, search_stock=""):
                 name="🔍 Target Peer"
             ))
 
-    is_dark = STATE.get("theme", "Dark Obsidian") == "Dark Obsidian"
+    is_dark = _is_dark_theme()
     fig_pca.update_layout(
         title=f"🤖 Unsupervised K-Means Cluster Map (PCA Variance: {var_exp[0]}% + {var_exp[1]}%)",
         xaxis_title=f"Principal Component 1 ({var_exp[0]}%)",
@@ -1240,7 +1441,7 @@ def run_ml_clustering(n_clusters=4, search_stock=""):
 def run_factor_scoring(w_momentum, w_income, w_value, w_quality, top_n=15):
     df = STATE["df"]
     if df is None or df.empty:
-        return go.Figure(), pd.DataFrame(), "⚠️ Please fetch live market data first."
+        return go.Figure(), pd.DataFrame()
 
     s = df.copy()
     mm = MinMaxScaler()
@@ -1282,7 +1483,7 @@ def run_factor_scoring(w_momentum, w_income, w_value, w_quality, top_n=15):
         for r in top["Rating"]
     ]
 
-    is_dark = STATE.get("theme", "Dark Obsidian") == "Dark Obsidian"
+    is_dark = _is_dark_theme()
     fig = go.Figure(go.Bar(
         x=top["name"], y=top["Score"].round(1),
         text=top["Rating"], textposition="outside",
@@ -1307,7 +1508,7 @@ def run_factor_scoring(w_momentum, w_income, w_value, w_quality, top_n=15):
         "basic_eps_net_income": "Basic EPS (₦)"
     })
 
-    return fig, res_df, "✅ Multi-factor ranking generated."
+    return fig, res_df
 
 # ==============================================================================
 # 8. MASTER GRADIO USER INTERFACE
@@ -1651,8 +1852,11 @@ Loaded directly from `Model mangement/Classification model/5 days prediction mod
     def master_refresh(search_text, sort_col, filter_strat, min_div, auto_sync):
         df, status = fetch_ngx_market()
         if auto_sync and df is not None and not df.empty:
-            ok, gsheet_msg = push_to_gsheet(df)
-            status += f"\n\n{gsheet_msg}"
+            if STATE.get("is_live_tv", False):
+                ok, gsheet_msg = push_to_gsheet(df)
+                status += f"\n\n{gsheet_msg}"
+            else:
+                status += "\n\nℹ️ Auto-sync skipped because fallback data was loaded (existing Google Sheet preserved)."
         kpis = compute_kpis(df)
         table = filter_screener_table(search_text, sort_col, min_div, filter_strat, df)
         c1, c2, c3 = build_market_charts(df)
